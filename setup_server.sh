@@ -23,8 +23,8 @@ fi
 AWG_PORT="${AWG_PORT:-41820}"
 FEC_PORT="${FEC_PORT:-4096}"
 RAW_PORT="${RAW_PORT:-443}"
-WG_MTU="${WG_MTU:-1360}"
-FEC_RATIO="${FEC_RATIO:-10:2}"
+WG_MTU="${WG_MTU:-1320}"
+FEC_RATIO="${FEC_RATIO:-5:2}"
 TUN_SUBNET="10.88.0.0/24"
 SERVER_TUN_IP="10.88.0.1"
 CLIENT_TUN_IP="10.88.0.2"
@@ -274,7 +274,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Nice=-10
-ExecStart=/usr/local/bin/speederv2 -s -l 0.0.0.0:${FEC_PORT} -r 127.0.0.1:${AWG_PORT} -f ${FEC_RATIO} --mode 0 --timeout 1 --queue-len 200 --mtu 1250 -k "${FEC_PASS}"
+ExecStart=/usr/local/bin/speederv2 -s -l 0.0.0.0:${FEC_PORT} -r 127.0.0.1:${AWG_PORT} -f ${FEC_RATIO} --mode 0 --timeout 1 --queue-len 200 --mtu 1220 -k "${FEC_PASS}"
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
