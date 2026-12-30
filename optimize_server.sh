@@ -142,8 +142,52 @@ if [[ -f "$CFG_FILE" ]]; then
   echo "  -> Updated ${CFG_FILE} MTU to ${WG_MTU} (keys preserved)"
 fi
 
+if [[ ! -x /usr/local/bin/speederv2 ]]; then
+  echo "  -> /usr/local/bin/speederv2 not found; downloading latest UDPspeeder..."
+  tmp_s="/tmp/udpspeeder_dl"
+  rm -rf "$tmp_s" && mkdir -p "$tmp_s"
+  s_url="$(curl -fsSL https://api.github.com/repos/wangyu-/UDPspeeder/releases/latest 2>/dev/null | jq -r '.assets[] | select(.name=="speederv2_binaries.tar.gz") | .browser_download_url' 2>/dev/null | head -n1 || true)"
+  if [[ -z "$s_url" ]]; then
+    s_url="https://github.com/wangyu-/UDPspeeder/releases/download/20261202.0/speederv2_amd64.tar.gz"
+  fi
+  if curl -fsSL "$s_url" -o "$tmp_s/speederv2.tar.gz"; then
+    tar -xzf "$tmp_s/speederv2.tar.gz" -C "$tmp_s"
+    s_bin="$(find "$tmp_s" -type f -name 'speederv2_amd64' | head -n1 || true)"
+    if [[ -n "$s_bin" ]]; then
+      install -m 755 "$s_bin" /usr/local/bin/speederv2
+      echo "  -> [OK] Installed /usr/local/bin/speederv2"
+    fi
+  else
+    echo "  -> [WARN] Failed to download UDPspeeder from GitHub."
+  fi
+  rm -rf "$tmp_s"
+fi
+
+if [[ ! -x /usr/local/bin/udp2raw ]]; then
+  echo "  -> /usr/local/bin/udp2raw not found; downloading latest udp2raw..."
+  tmp_r="/tmp/udp2raw_dl"
+  rm -rf "$tmp_r" && mkdir -p "$tmp_r"
+  r_url="$(curl -fsSL https://api.github.com/repos/wangyu-/udp2raw/releases/latest 2>/dev/null | jq -r '.assets[] | select(.name=="udp2raw_binaries.tar.gz") | .browser_download_url' 2>/dev/null | head -n1 || true)"
+  if [[ -n "$r_url" ]]; then
+    if curl -fsSL "$r_url" -o "$tmp_r/udp2raw.tar.gz"; then
+      tar -xzf "$tmp_r/udp2raw.tar.gz" -C "$tmp_r"
+      r_bin="$(find "$tmp_r" -type f -name 'udp2raw_amd64' | head -n1 || true)"
+      if [[ -n "$r_bin" ]]; then
+        install -m 755 "$r_bin" /usr/local/bin/udp2raw
+        echo "  -> [OK] Installed /usr/local/bin/udp2raw"
+      fi
+    else
+      echo "  -> [WARN] Failed to download udp2raw from GitHub."
+    fi
+  fi
+  rm -rf "$tmp_r"
+fi
+
 if [[ -x /usr/local/bin/speederv2 ]]; then
   FEC_PASS="$(grep -oP '(?<=-k ")[^"]+' /etc/systemd/system/cs2-udpspeeder.service 2>/dev/null || grep -oP '(?<=-k )[^ ]+' /etc/systemd/system/cs2-udpspeeder.service 2>/dev/null || true)"
+  if [[ -z "$FEC_PASS" && -f /root/cs2-client-config.json ]]; then
+    FEC_PASS="$(jq -r '.fec_key // empty' /root/cs2-client-config.json 2>/dev/null || true)"
+  fi
   if [[ -n "$FEC_PASS" ]]; then
     cat <<EOF > /etc/systemd/system/cs2-udpspeeder.service
 [Unit]
@@ -162,12 +206,18 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-    echo "  -> Updated cs2-udpspeeder.service (FEC=${FEC_RATIO}, MTU=${FEC_MTU}, Nice=-10)"
+    systemctl daemon-reload
+    systemctl enable --now cs2-udpspeeder.service >/dev/null 2>&1 || true
+    ufw allow "${FEC_PORT}/udp" >/dev/null 2>&1 || true
+    echo "  -> [OK] Enabled cs2-udpspeeder.service (port ${FEC_PORT}/udp, FEC=${FEC_RATIO}, MTU=${FEC_MTU}, Nice=-10)"
   fi
 fi
 
 if [[ -x /usr/local/bin/udp2raw ]]; then
   RAW_PASS="$(grep -oP '(?<=-k ")[^"]+' /etc/systemd/system/cs2-udp2raw.service 2>/dev/null || grep -oP '(?<=-k )[^ ]+' /etc/systemd/system/cs2-udp2raw.service 2>/dev/null || true)"
+  if [[ -z "$RAW_PASS" && -f /root/cs2-client-config.json ]]; then
+    RAW_PASS="$(jq -r '.raw_key // empty' /root/cs2-client-config.json 2>/dev/null || true)"
+  fi
   if [[ -n "$RAW_PASS" ]]; then
     cat <<EOF > /etc/systemd/system/cs2-udp2raw.service
 [Unit]
@@ -186,7 +236,10 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-    echo "  -> Updated cs2-udp2raw.service (--fix-gro, Nice=-10)"
+    systemctl daemon-reload
+    systemctl enable --now cs2-udp2raw.service >/dev/null 2>&1 || true
+    ufw allow "${RAW_PORT}/tcp" >/dev/null 2>&1 || true
+    echo "  -> [OK] Enabled cs2-udp2raw.service (port ${RAW_PORT}/tcp, --fix-gro, Nice=-10)"
   fi
 fi
 
