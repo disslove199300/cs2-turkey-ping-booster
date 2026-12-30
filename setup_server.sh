@@ -15,9 +15,16 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 
+OPTIMIZE_ONLY="false"
+if [[ "${1:-}" == "--optimize-only" ]]; then
+  OPTIMIZE_ONLY="true"
+fi
+
 AWG_PORT="${AWG_PORT:-41820}"
 FEC_PORT="${FEC_PORT:-4096}"
 RAW_PORT="${RAW_PORT:-443}"
+WG_MTU="${WG_MTU:-1360}"
+FEC_RATIO="${FEC_RATIO:-10:2}"
 TUN_SUBNET="10.88.0.0/24"
 SERVER_TUN_IP="10.88.0.1"
 CLIENT_TUN_IP="10.88.0.2"
@@ -51,37 +58,53 @@ apt-get install -y \
 echo "============================================================"
 echo " [3/7] Applying CS2 Low-Latency Gaming Kernel Tuning..."
 echo "============================================================"
+modprobe nf_conntrack >/dev/null 2>&1 || true
+modprobe tcp_bbr >/dev/null 2>&1 || true
+
 cat <<'EOF' > /etc/sysctl.d/99-cs2-gaming.conf
 # Routing / Forwarding
 net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 1
+net.ipv4.conf.all.src_valid_mark = 1
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.default.rp_filter = 0
 
 # Low bufferbloat congestion control
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 
 # Large UDP buffers for game packets & FEC bursts
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 524288
+net.core.wmem_default = 524288
+net.core.optmem_max = 65536
+net.ipv4.udp_rmem_min = 32768
+net.ipv4.udp_wmem_min = 32768
+net.ipv4.udp_mem = 65536 131072 262144
 
-# NIC queue / backlog tuning
-net.core.netdev_max_backlog = 16384
-net.core.somaxconn = 4096
+# NIC queue / low-latency polling tuning
+net.core.netdev_max_backlog = 32768
+net.core.somaxconn = 8192
+net.core.busy_read = 50
+net.core.busy_poll = 50
 
-# Keep connections hot & avoid slow start after brief idle
+# Keep connections hot & avoid slow start / bufferbloat
 net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.ip_local_port_range = 10240 65535
 
 # Conntrack headroom
 net.netfilter.nf_conntrack_max = 262144
 EOF
 
-sysctl --system >/dev/null
+sysctl --system >/dev/null 2>&1 || true
+
+# Reduce micro-jitter on primary NIC if supported
+ethtool -K "$DEFAULT_IFACE" gro off gso off tso off >/dev/null 2>&1 || true
 
 cat <<'EOF' > /etc/security/limits.d/99-cs2-gaming.conf
 * soft nofile 1048576
@@ -92,6 +115,29 @@ EOF
 
 echo "  -> Congestion control: $(sysctl -n net.ipv4.tcp_congestion_control)"
 echo "  -> Default qdisc     : $(sysctl -n net.core.default_qdisc)"
+
+if [[ "$OPTIMIZE_ONLY" == "true" ]]; then
+  echo "  -> [--optimize-only] Keeping existing keys and updating service tuning..."
+  if [[ -f /etc/systemd/system/cs2-udpspeeder.service ]]; then
+    sed -i 's|--timeout 1 -k|--timeout 1 --queue-len 200 --mtu 1250 -k|g' /etc/systemd/system/cs2-udpspeeder.service
+    if ! grep -q '^Nice=' /etc/systemd/system/cs2-udpspeeder.service; then
+      sed -i '/^\[Service\]/a Nice=-10' /etc/systemd/system/cs2-udpspeeder.service
+    fi
+  fi
+  if [[ -f /etc/systemd/system/cs2-udp2raw.service ]]; then
+    if ! grep -q -- '--fix-gro' /etc/systemd/system/cs2-udp2raw.service; then
+      sed -i 's|--raw-mode faketcp -a|--raw-mode faketcp -a --fix-gro|g' /etc/systemd/system/cs2-udp2raw.service
+    fi
+    if ! grep -q '^Nice=' /etc/systemd/system/cs2-udp2raw.service; then
+      sed -i '/^\[Service\]/a Nice=-10' /etc/systemd/system/cs2-udp2raw.service
+    fi
+  fi
+  systemctl daemon-reload
+  systemctl restart cs2-udpspeeder.service 2>/dev/null || true
+  systemctl restart cs2-udp2raw.service 2>/dev/null || true
+  echo "  -> [OK] Server kernel & service optimization applied without changing keys!"
+  exit 0
+fi
 
 echo "============================================================"
 echo " [4/7] Installing AmneziaWG (with WireGuard fallback)..."
@@ -148,7 +194,7 @@ cat <<EOF > "${CFG_DIR}/${IFACE_NAME}.conf"
 Address = ${SERVER_TUN_IP}/24
 ListenPort = ${AWG_PORT}
 PrivateKey = ${SERVER_PRIV}
-MTU = 1320
+MTU = ${WG_MTU}
 $(if [[ "$USE_AWG" == "true" ]]; then cat <<AWG_PARAMS
 Jc = ${JC}
 Jmin = ${JMIN}
@@ -161,8 +207,8 @@ H3 = ${H3}
 H4 = ${H4}
 AWG_PARAMS
 fi)
-PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s ${TUN_SUBNET} -o ${DEFAULT_IFACE} -j MASQUERADE; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s ${TUN_SUBNET} -o ${DEFAULT_IFACE} -j MASQUERADE; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s ${TUN_SUBNET} -o ${DEFAULT_IFACE} -j MASQUERADE; iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s ${TUN_SUBNET} -o ${DEFAULT_IFACE} -j MASQUERADE; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
 [Peer]
 PublicKey = ${CLIENT_PUB}
@@ -227,7 +273,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/speederv2 -s -l 0.0.0.0:${FEC_PORT} -r 127.0.0.1:${AWG_PORT} -f 10:2 --mode 0 --timeout 1 -k "${FEC_PASS}"
+Nice=-10
+ExecStart=/usr/local/bin/speederv2 -s -l 0.0.0.0:${FEC_PORT} -r 127.0.0.1:${AWG_PORT} -f ${FEC_RATIO} --mode 0 --timeout 1 --queue-len 200 --mtu 1250 -k "${FEC_PASS}"
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
@@ -248,7 +295,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/udp2raw -s -l 0.0.0.0:${RAW_PORT} -r 127.0.0.1:${AWG_PORT} -k "${TUNNEL_PASS}" --raw-mode faketcp -a --cipher-mode xor --auth-mode simple
+Nice=-10
+ExecStart=/usr/local/bin/udp2raw -s -l 0.0.0.0:${RAW_PORT} -r 127.0.0.1:${AWG_PORT} -k "${TUNNEL_PASS}" --raw-mode faketcp -a --fix-gro --cipher-mode xor --auth-mode simple
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
@@ -309,7 +357,8 @@ cat <<EOF > "$OUT_JSON"
   "awg_port": ${AWG_PORT},
   "fec_port": ${FEC_PORT},
   "raw_port": ${RAW_PORT},
-  "mtu": 1320,
+  "mtu": ${WG_MTU},
+  "fec_ratio": "${FEC_RATIO}",
   "tunnel_ip": "${CLIENT_TUN_IP}/32",
   "server_public_key": "${SERVER_PUB}",
   "client_private_key": "${CLIENT_PRIV}",
@@ -328,6 +377,7 @@ cat <<EOF > "$OUT_JSON"
     "h4": ${H4}
   },
   "cs2_allowed_ips": [
+    "${SERVER_TUN_IP}/32",
     "155.133.224.0/19",
     "162.254.192.0/21",
     "185.25.180.0/22",
